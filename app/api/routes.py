@@ -36,10 +36,13 @@ from app.services.document_classification_service import classify_document
 from app.services.legal_information_extraction_service import (
     extract_legal_information
 )
-
+from app.models.legal_review_report import LegalReviewReport
 from app.models.legal_extraction import LegalExtraction
 from app.models.legal_risk_assessment import LegalRiskAssessment
 from app.services.legal_risk_assessment_service import assess_legal_risks
+from app.services.legal_review_report_service import (
+    generate_legal_review_report
+)
 
 # 2. Router initialization
 router = APIRouter(prefix="/api/v1", tags=["Documents"])
@@ -67,6 +70,10 @@ class SemanticSearchRequest(BaseModel):
     )
     document_id: str | None = None
 
+class ReviewDecisionRequest(BaseModel):
+    decision: str = Field(..., description="approved or rejected")
+    reviewed_by: str = Field(..., min_length=2, max_length=150)
+    reviewer_comments: str = Field(..., min_length=1)
 
 router = APIRouter()
 
@@ -774,5 +781,260 @@ def get_document_risk_assessment(
         "risk_summary": assessment.risk_summary,
         "risks": assessment.risks,
         "created_at": assessment.created_at
+    }
+
+@router.post("/documents/{document_id}/generate-review-report")
+def generate_document_review_report(
+    document_id: str,
+    db: Session = Depends(get_db)
+):
+    document = db.query(Document).filter(
+        Document.document_id == document_id
+    ).first()
+
+    if not document:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found"
+        )
+
+    classification = db.query(Document).filter(
+        Document.document_id == document_id
+    ).first()
+
+    if not classification or not classification.document_type:
+        raise HTTPException(
+            status_code=400,
+            detail="Document classification not available"
+        )
+
+    extraction = db.query(LegalExtraction).filter(
+        LegalExtraction.document_id == document_id
+    ).first()
+
+    if not extraction:
+        raise HTTPException(
+            status_code=400,
+            detail="Legal information extraction not available"
+        )
+
+    risk_assessment = db.query(LegalRiskAssessment).filter(
+        LegalRiskAssessment.document_id == document_id
+    ).first()
+
+    if not risk_assessment:
+        raise HTTPException(
+            status_code=400,
+            detail="Legal risk assessment not available"
+        )
+
+    classification_data = {
+        "document_type": document.document_type,
+        "confidence": document.classification_confidence,
+        "reason": document.classification_reason
+    }
+
+    extraction_data = {
+        "document_type": extraction.document_type,
+        "party_1": extraction.party_1,
+        "party_2": extraction.party_2,
+        "effective_date": extraction.effective_date,
+        "expiry_date": extraction.expiry_date,
+        "contract_duration": extraction.contract_duration,
+        "payment_terms": extraction.payment_terms,
+        "termination_notice": extraction.termination_notice,
+        "governing_law": extraction.governing_law
+    }
+
+    risk_data = {
+        "overall_risk_level": risk_assessment.overall_risk_level,
+        "risk_summary": risk_assessment.risk_summary,
+        "risks": risk_assessment.risks
+    }
+
+    document_data = {
+        "document_id": document.document_id,
+        "filename": document.filename
+    }
+
+    try:
+        report_result = generate_legal_review_report(
+            document_data=document_data,
+            classification_data=classification_data,
+            extraction_data=extraction_data,
+            risk_data=risk_data
+        )
+
+        report = db.query(LegalReviewReport).filter(
+            LegalReviewReport.document_id == document_id
+        ).first()
+
+        if not report:
+            report = LegalReviewReport(
+                document_id=document_id
+            )
+            db.add(report)
+
+        report.executive_summary = report_result["executive_summary"]
+        report.document_overview = report_result["document_overview"]
+        report.report_data = report_result
+        report.report_status = "completed"
+
+        db.commit()
+        db.refresh(report)
+
+        return {
+            "document_id": document_id,
+            "report_id": report.report_id,
+            "report_status": report.report_status,
+            "human_review_status": report.human_review_status,
+            "executive_summary": report.executive_summary,
+            "document_overview": report.document_overview,
+            "report": report.report_data,
+            "created_at": report.created_at
+        }
+
+    except Exception as exc:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"Legal review report generation failed: {str(exc)}"
+        )
+
+@router.get("/documents/{document_id}/review-report")
+def get_legal_review_report(
+    document_id: str,
+    db: Session = Depends(get_db)
+):
+    document = db.query(Document).filter(
+        Document.document_id == document_id
+    ).first()
+
+    if not document:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found"
+        )
+
+    report = db.query(LegalReviewReport).filter(
+        LegalReviewReport.document_id == document_id
+    ).first()
+
+    if not report:
+        raise HTTPException(
+            status_code=404,
+            detail="Legal review report not found"
+        )
+
+    return {
+        "document_id": document.document_id,
+        "filename": document.filename,
+        "report_id": report.report_id,
+        "report_status": report.report_status,
+        "human_review_status": report.human_review_status,
+        "executive_summary": report.executive_summary,
+        "document_overview": report.document_overview,
+        "report": report.report_data,
+        "created_at": report.created_at
+    }
+
+@router.post("/documents/{document_id}/review")
+def review_legal_document(
+    document_id: str,
+    request: ReviewDecisionRequest,
+    db: Session = Depends(get_db)
+):
+    decision = request.decision.strip().lower()
+
+    if decision not in {"approved", "rejected"}:
+        raise HTTPException(
+            status_code=400,
+            detail="Decision must be approved or rejected"
+        )
+
+    report = db.query(LegalReviewReport).filter(
+        LegalReviewReport.document_id == document_id
+    ).first()
+
+    if not report:
+        raise HTTPException(
+            status_code=404,
+            detail="Legal review report not found"
+        )
+
+    if report.report_status != "completed":
+        raise HTTPException(
+            status_code=400,
+            detail="Only completed reports can be reviewed"
+        )
+
+    if report.human_review_status != "pending":
+        raise HTTPException(
+            status_code=409,
+            detail="This report has already been reviewed"
+        )
+
+    try:
+        report.human_review_status = decision
+        report.reviewed_by = request.reviewed_by.strip()
+        report.reviewer_comments = request.reviewer_comments.strip()
+        report.reviewed_at = datetime.now(timezone.utc)
+
+        db.commit()
+        db.refresh(report)
+
+        return {
+            "document_id": document_id,
+            "report_id": report.report_id,
+            "report_status": report.report_status,
+            "human_review_status": report.human_review_status,
+            "reviewed_by": report.reviewed_by,
+            "reviewer_comments": report.reviewer_comments,
+            "reviewed_at": report.reviewed_at,
+            "message": f"Legal review report {decision} successfully"
+        }
+
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to update legal review status"
+        )
+
+@router.get("/documents/{document_id}/review-status")
+def get_legal_review_status(
+    document_id: str,
+    db: Session = Depends(get_db)
+):
+    document = db.query(Document).filter(
+        Document.document_id == document_id
+    ).first()
+
+    if not document:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found"
+        )
+
+    report = db.query(LegalReviewReport).filter(
+        LegalReviewReport.document_id == document_id
+    ).first()
+
+    if not report:
+        raise HTTPException(
+            status_code=404,
+            detail="Legal review report not found"
+        )
+
+    return {
+        "document_id": document_id,
+        "filename": document.filename,
+        "report_id": report.report_id,
+        "report_status": report.report_status,
+        "human_review_status": report.human_review_status,
+        "reviewed_by": report.reviewed_by,
+        "reviewer_comments": report.reviewer_comments,
+        "reviewed_at": report.reviewed_at
     }
 

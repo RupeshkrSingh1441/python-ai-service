@@ -8,6 +8,7 @@ from app.models.document_chunk import DocumentChunk
 from app.models.chunk_embedding import ChunkEmbedding
 from app.models.legal_extraction import LegalExtraction
 from app.models.legal_risk_assessment import LegalRiskAssessment
+from app.models.legal_review_report import LegalReviewReport
 
 
 app = FastAPI(
