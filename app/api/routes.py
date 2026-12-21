@@ -1,0 +1,778 @@
+
+import os
+import tempfile
+
+from fastapi import (
+    APIRouter,
+    UploadFile,
+    File,
+    Depends,
+    HTTPException
+)
+
+from sqlalchemy.orm import Session
+from datetime import datetime, timezone
+
+from app.core.database import get_db
+from app.models.document import Document
+
+from app.services.document_service import save_document
+from app.services.pdf_extraction_service import extract_pdf_text
+
+from app.services.azure_blob_service import (
+    download_blob,
+    delete_blob
+)
+from app.services.document_chunk_service import create_document_chunks
+from app.services.chunk_embedding_service import (
+    generate_document_embeddings
+)
+
+from app.services.semantic_search_service import search_similar_chunks
+
+from pydantic import BaseModel, Field
+from app.services.rag_service import answer_document_question
+from app.services.document_classification_service import classify_document
+from app.services.legal_information_extraction_service import (
+    extract_legal_information
+)
+
+from app.models.legal_extraction import LegalExtraction
+from app.models.legal_risk_assessment import LegalRiskAssessment
+from app.services.legal_risk_assessment_service import assess_legal_risks
+
+# 2. Router initialization
+router = APIRouter(prefix="/api/v1", tags=["Documents"])
+
+class DocumentQuestionRequest(BaseModel):
+    question: str = Field(
+        ...,
+        min_length=3,
+        description="Question about the uploaded document"
+    )
+    top_k: int = Field(default=5, ge=1, le=20)
+    document_id: str | None = None
+
+
+class SemanticSearchRequest(BaseModel):
+    query: str = Field(
+        ...,
+        min_length=3,
+        description="Natural language question"
+    )
+    top_k: int = Field(
+        default=5,
+        ge=1,
+        le=20
+    )
+    document_id: str | None = None
+
+
+router = APIRouter()
+
+
+@router.post("/documents/upload")
+async def upload_document(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db)
+):
+
+    result = await save_document(file)
+
+    try:
+
+        document = Document(
+            document_id=result["document_id"],
+            filename=result["filename"],
+            storage_path=result["storage_path"],
+            file_size=result["file_size"],
+            content_type=result["content_type"],
+            status=result["status"]
+        )
+
+        db.add(document)
+        db.commit()
+        db.refresh(document)
+
+        return {
+            "success": True,
+            "message": "Document uploaded and saved successfully",
+            "data": {
+                "document_id": document.document_id,
+                "filename": document.filename,
+                "file_size": document.file_size,
+                "content_type": document.content_type,
+                "status": document.status,
+                "uploaded_at": document.uploaded_at
+            }
+        }
+
+    except Exception:
+
+        db.rollback()
+
+        # Remove Azure blob if database save fails
+        try:
+            delete_blob(result["blob_name"])
+        except Exception:
+            pass
+
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to save document metadata"
+        )
+
+
+@router.get("/documents")
+def get_documents(
+    db: Session = Depends(get_db)
+):
+
+    documents = db.query(Document).order_by(
+        Document.uploaded_at.desc()
+    ).all()
+
+    return {
+        "success": True,
+        "total": len(documents),
+        "documents": [
+            {
+                "document_id": doc.document_id,
+                "filename": doc.filename,
+                "file_size": doc.file_size,
+                "content_type": doc.content_type,
+                "status": doc.status,
+                "uploaded_at": doc.uploaded_at
+            }
+            for doc in documents
+        ]
+    }
+
+
+@router.get("/documents/{document_id}")
+def get_document_by_id(
+    document_id: str,
+    db: Session = Depends(get_db)
+):
+
+    document = db.query(Document).filter(
+        Document.document_id == document_id
+    ).first()
+
+    if not document:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found"
+        )
+
+    return {
+        "success": True,
+        "data": {
+            "document_id": document.document_id,
+            "filename": document.filename,
+            "file_size": document.file_size,
+            "content_type": document.content_type,
+            "status": document.status,
+            "uploaded_at": document.uploaded_at
+        }
+    }
+
+
+@router.post("/documents/{document_id}/extract")
+def extract_document(
+    document_id: str,
+    db: Session = Depends(get_db)
+):
+
+    document = db.query(Document).filter(
+        Document.document_id == document_id
+    ).first()
+
+    if not document:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found"
+        )
+
+    temp_path = None
+
+    try:
+
+        # 1. Download PDF from Azure Blob Storage
+        pdf_bytes = download_blob(document.storage_path)
+
+        # 2. Create temporary PDF for existing extraction service
+        with tempfile.NamedTemporaryFile(
+            suffix=".pdf",
+            delete=False
+        ) as temp_file:
+
+            temp_file.write(pdf_bytes)
+            temp_path = temp_file.name
+
+        # 3. Extract PDF text
+        result = extract_pdf_text(temp_path)
+
+        # 4. Update PostgreSQL
+        document.extracted_text = (
+            result["extracted_text"].replace("\x00", "")
+        )
+
+        document.page_count = result["page_count"]
+        document.status = result["status"]
+        document.processed_at = datetime.now(timezone.utc)
+
+        db.commit()
+        db.refresh(document)
+
+        return {
+            "success": True,
+            "message": "Document processing completed",
+            "data": {
+                "document_id": document.document_id,
+                "filename": document.filename,
+                "page_count": document.page_count,
+                "status": document.status,
+                "extracted_characters": len(
+                    document.extracted_text or ""
+                ),
+                "preview": (
+                    document.extracted_text or ""
+                )[:500],
+                "processed_at": document.processed_at
+            }
+        }
+
+    except Exception as ex:
+
+        db.rollback()
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"Document extraction failed: {str(ex)}"
+        )
+
+    finally:
+
+        # 5. Remove temporary local PDF
+        if temp_path and os.path.exists(temp_path):
+            os.remove(temp_path)
+
+
+@router.get("/documents/{document_id}/text")
+def get_extracted_text(
+    document_id: str,
+    db: Session = Depends(get_db)
+):
+
+    document = db.query(Document).filter(
+        Document.document_id == document_id
+    ).first()
+
+    if not document:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found"
+        )
+
+    if not document.extracted_text:
+        raise HTTPException(
+            status_code=404,
+            detail="No extracted text available. Process the document first."
+        )
+
+    return {
+        "success": True,
+        "document_id": document.document_id,
+        "filename": document.filename,
+        "page_count": document.page_count,
+        "extracted_text": document.extracted_text
+    }
+
+@router.post("/documents/{document_id}/chunk")
+def chunk_document(
+    document_id: str,
+    db: Session = Depends(get_db)
+):
+    document = db.query(Document).filter(
+        Document.document_id == document_id
+    ).first()
+
+    if not document:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found"
+        )
+
+    if not document.extracted_text:
+        raise HTTPException(
+            status_code=400,
+            detail="Extract document text before chunking"
+        )
+
+    try:
+        chunks = create_document_chunks(
+            db=db,
+            document_id=document_id,
+            extracted_text=document.extracted_text
+        )
+
+        return {
+            "message": "Document chunking completed",
+            "document_id": document_id,
+            "total_chunks": len(chunks),
+            "chunks": [
+                {
+                    "chunk_id": chunk.chunk_id,
+                    "chunk_index": chunk.chunk_index,
+                    "content": chunk.content
+                }
+                for chunk in chunks
+            ]
+        }
+
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to create document chunks"
+        )
+
+@router.post("/documents/{document_id}/embeddings")
+def create_document_embeddings(
+    document_id: str,
+    db: Session = Depends(get_db)
+):
+    document = db.query(Document).filter(
+        Document.document_id == document_id
+    ).first()
+
+    if not document:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found"
+        )
+
+    try:
+        result = generate_document_embeddings(
+            db=db,
+            document_id=document_id
+        )
+
+        return {
+            "message": "Embedding generation completed",
+            **result
+        }
+
+    except ValueError as error:
+        raise HTTPException(
+            status_code=400,
+            detail=str(error)
+        )
+
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to generate document embeddings"
+        )
+@router.post("/search/semantic")
+def semantic_search(
+    request: SemanticSearchRequest,
+    db: Session = Depends(get_db)
+):
+    try:
+        results = search_similar_chunks(
+            db=db,
+            query=request.query,
+            top_k=request.top_k,
+            document_id=request.document_id
+        )
+
+        return {
+            "query": request.query,
+            "total_results": len(results),
+            "results": results
+        }
+
+    except ValueError as error:
+        raise HTTPException(
+            status_code=400,
+            detail=str(error)
+        )
+
+    except Exception:
+        raise HTTPException(
+            status_code=500,
+            detail="Semantic search failed"
+        )
+
+@router.post("/documents/ask")
+def ask_document_question(
+    request: DocumentQuestionRequest,
+    db: Session = Depends(get_db)
+):
+    try:
+        # Validate optional document ID
+        if request.document_id:
+            document = db.query(Document).filter(
+                Document.document_id == request.document_id
+            ).first()
+
+            if not document:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Document not found"
+                )
+
+        result = answer_document_question(
+            db=db,
+            question=request.question,
+            top_k=request.top_k,
+            document_id=request.document_id
+        )
+
+        return result
+
+    except HTTPException:
+        raise
+
+    except ValueError as error:
+        raise HTTPException(
+            status_code=400,
+            detail=str(error)
+        )
+
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to generate document answer"
+        )
+
+
+@router.post("/documents/{document_id}/classify")
+def classify_uploaded_document(
+    document_id: str,
+    db: Session = Depends(get_db)
+):
+    document = db.query(Document).filter(
+        Document.document_id == document_id
+    ).first()
+
+    if not document:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found"
+        )
+
+    if not document.extracted_text:
+        raise HTTPException(
+            status_code=400,
+            detail="Document text has not been extracted"
+        )
+
+    try:
+        # Run AI classification
+        result = classify_document(document.extracted_text)
+
+        # Persist classification results
+        document.document_type = result["document_type"]
+        document.classification_confidence = result["confidence"]
+        document.classification_reason = result["reason"]
+        document.classification_status = "completed"
+        document.classified_at = datetime.now(timezone.utc)
+
+        db.commit()
+        db.refresh(document)
+
+        return {
+            "document_id": document.document_id,
+            "filename": document.filename,
+            "document_type": document.document_type,
+            "confidence": document.classification_confidence,
+            "reason": document.classification_reason,
+            "classification_status": document.classification_status,
+            "classified_at": document.classified_at
+        }
+
+    except ValueError as error:
+        db.rollback()
+        raise HTTPException(
+            status_code=400,
+            detail=str(error)
+        )
+
+    except Exception:
+        db.rollback()
+        import traceback
+        traceback.print_exc()
+
+        raise HTTPException(
+            status_code=500,
+            detail="Document classification failed"
+        )
+
+@router.get("/documents/{document_id}/classification")
+def get_document_classification(
+    document_id: str,
+    db: Session = Depends(get_db)
+):
+    document = db.query(Document).filter(
+        Document.document_id == document_id
+    ).first()
+
+    if not document:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found"
+        )
+
+    if document.classification_status != "completed":
+        raise HTTPException(
+            status_code=404,
+            detail="Document classification is not available"
+        )
+
+    return {
+        "document_id": document.document_id,
+        "filename": document.filename,
+        "document_type": document.document_type,
+        "confidence": document.classification_confidence,
+        "reason": document.classification_reason,
+        "classification_status": document.classification_status,
+        "classified_at": document.classified_at
+    }
+
+@router.post("/documents/{document_id}/extract-legal-info")
+def extract_document_legal_information(
+    document_id: str,
+    db: Session = Depends(get_db)
+):
+    document = db.query(Document).filter(
+        Document.document_id == document_id
+    ).first()
+
+    if not document:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found"
+        )
+
+    if not document.extracted_text:
+        raise HTTPException(
+            status_code=400,
+            detail="Document text has not been extracted"
+        )
+
+    try:
+        # Step 1: Extract information using GPT-4.1-mini
+        result = extract_legal_information(
+            document.extracted_text
+        )
+
+        # Step 2: Check whether extraction already exists
+        extraction = (
+            db.query(LegalExtraction)
+            .filter(
+                LegalExtraction.document_id == document_id
+            )
+            .first()
+        )
+
+        # Step 3: Create or update the extraction record
+        if not extraction:
+            extraction = LegalExtraction(
+                document_id=document_id
+            )
+            db.add(extraction)
+
+        extraction.document_type = result["document_type"]
+        extraction.party_1 = result["party_1"]
+        extraction.party_2 = result["party_2"]
+        extraction.effective_date = result["effective_date"]
+        extraction.expiry_date = result["expiry_date"]
+        extraction.contract_duration = result["contract_duration"]
+        extraction.payment_terms = result["payment_terms"]
+        extraction.termination_notice = result["termination_notice"]
+        extraction.governing_law = result["governing_law"]
+        extraction.extraction_status = "completed"
+
+        db.commit()
+        db.refresh(extraction)
+
+        return {
+            "document_id": document_id,
+            "filename": document.filename,
+            "extraction_id": extraction.extraction_id,
+            "extraction_status": extraction.extraction_status,
+            "extracted_information": result
+        }
+
+    except ValueError as error:
+        db.rollback()
+        raise HTTPException(
+            status_code=400,
+            detail=str(error)
+        )
+
+    except Exception:
+        db.rollback()
+        import traceback
+        traceback.print_exc()
+
+        raise HTTPException(
+            status_code=500,
+            detail="Legal information extraction failed"
+        )
+
+@router.get("/documents/{document_id}/legal-extraction")
+def get_document_legal_extraction(
+    document_id: str,
+    db: Session = Depends(get_db)
+):
+    # Step 1: Check whether the document exists
+    document = db.query(Document).filter(
+        Document.document_id == document_id
+    ).first()
+
+    if not document:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found"
+        )
+
+    # Step 2: Retrieve saved extraction from PostgreSQL
+    extraction = (
+        db.query(LegalExtraction)
+        .filter(
+            LegalExtraction.document_id == document_id
+        )
+        .first()
+    )
+
+    if not extraction:
+        raise HTTPException(
+            status_code=404,
+            detail="Legal information extraction not found"
+        )
+
+    # Step 3: Return stored information
+    return {
+        "document_id": document.document_id,
+        "filename": document.filename,
+        "extraction_id": extraction.extraction_id,
+        "extraction_status": extraction.extraction_status,
+        "created_at": extraction.created_at,
+        "extracted_information": {
+            "document_type": extraction.document_type,
+            "party_1": extraction.party_1,
+            "party_2": extraction.party_2,
+            "effective_date": extraction.effective_date,
+            "expiry_date": extraction.expiry_date,
+            "contract_duration": extraction.contract_duration,
+            "payment_terms": extraction.payment_terms,
+            "termination_notice": extraction.termination_notice,
+            "governing_law": extraction.governing_law
+        }
+    }
+
+@router.post("/documents/{document_id}/assess-risks")
+def assess_document_risks(
+    document_id: str,
+    db: Session = Depends(get_db)
+):
+    document = db.query(Document).filter(
+        Document.document_id == document_id
+    ).first()
+
+    if not document:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found"
+        )
+
+    if not document.extracted_text:
+        raise HTTPException(
+            status_code=400,
+            detail="Document text is not available for risk assessment"
+        )
+
+    try:
+        risk_result = assess_legal_risks(document.extracted_text)
+
+        assessment = db.query(LegalRiskAssessment).filter(
+            LegalRiskAssessment.document_id == document_id
+        ).first()
+
+        if not assessment:
+            assessment = LegalRiskAssessment(
+                document_id=document_id
+            )
+            db.add(assessment)
+
+        assessment.overall_risk_level = risk_result["overall_risk_level"]
+        assessment.risk_summary = risk_result["risk_summary"]
+        assessment.risks = risk_result["risks"]
+        assessment.assessment_status = "completed"
+
+        db.commit()
+        db.refresh(assessment)
+
+        return {
+            "document_id": document_id,
+            "assessment_id": assessment.assessment_id,
+            "assessment_status": assessment.assessment_status,
+            "overall_risk_level": assessment.overall_risk_level,
+            "risk_summary": assessment.risk_summary,
+            "risks": assessment.risks,
+            "created_at": assessment.created_at
+        }
+
+    except Exception as exc:
+        db.rollback()
+
+        if isinstance(exc, HTTPException):
+            raise
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"Risk assessment failed: {str(exc)}"
+        )
+
+@router.get("/documents/{document_id}/risk-assessment")
+def get_document_risk_assessment(
+    document_id: str,
+    db: Session = Depends(get_db)
+):
+    document = db.query(Document).filter(
+        Document.document_id == document_id
+    ).first()
+
+    if not document:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found"
+        )
+
+    assessment = db.query(LegalRiskAssessment).filter(
+        LegalRiskAssessment.document_id == document_id
+    ).first()
+
+    if not assessment:
+        raise HTTPException(
+            status_code=404,
+            detail="Risk assessment not found"
+        )
+
+    return {
+        "document_id": document_id,
+        "filename": document.filename,
+        "assessment_id": assessment.assessment_id,
+        "assessment_status": assessment.assessment_status,
+        "overall_risk_level": assessment.overall_risk_level,
+        "risk_summary": assessment.risk_summary,
+        "risks": assessment.risks,
+        "created_at": assessment.created_at
+    }
+
