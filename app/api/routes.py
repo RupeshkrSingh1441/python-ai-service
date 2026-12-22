@@ -43,6 +43,9 @@ from app.services.legal_risk_assessment_service import assess_legal_risks
 from app.services.legal_review_report_service import (
     generate_legal_review_report
 )
+from app.services.legal_review_workflow_service import (
+    execute_legal_review_workflow
+)
 
 # 2. Router initialization
 router = APIRouter(prefix="/api/v1", tags=["Documents"])
@@ -1037,4 +1040,162 @@ def get_legal_review_status(
         "reviewer_comments": report.reviewer_comments,
         "reviewed_at": report.reviewed_at
     }
+
+@router.post("/documents/{document_id}/execute-legal-review")
+def execute_document_legal_review(
+    document_id: str,
+    db: Session = Depends(get_db)
+):
+    # 1. Retrieve document
+    document = db.query(Document).filter(
+        Document.document_id == document_id
+    ).first()
+
+    if not document:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found"
+        )
+
+    if not document.extracted_text or not document.extracted_text.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Extracted document text is not available"
+        )
+
+    # 2. Execute LangGraph
+    try:
+        result = execute_legal_review_workflow(
+            document_id=document.document_id,
+            filename=document.filename,
+            document_text=document.extracted_text
+        )
+
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=str(exc)
+        )
+
+    # 3. Check workflow status
+    if result.get("workflow_status") != "completed":
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "message": "Legal review workflow failed",
+                "failed_step": result.get("failed_step"),
+                "error": result.get("error_message")
+            }
+        )
+
+    classification = result["classification_result"]
+    extraction = result["extraction_result"]
+    risk = result["risk_assessment_result"]
+    review_report = result["review_report_result"]
+
+    try:
+        # 4. Update document classification
+        document.document_type = classification["document_type"]
+        document.classification_confidence = classification["confidence"]
+        document.classification_reason = classification["reason"]
+        document.classification_status = "completed"
+        document.classified_at = datetime.now(timezone.utc)
+
+        # 5. Save legal extraction
+        extraction_record = db.query(LegalExtraction).filter(
+            LegalExtraction.document_id == document_id
+        ).first()
+
+        if not extraction_record:
+            extraction_record = LegalExtraction(
+                document_id=document_id
+            )
+            db.add(extraction_record)
+
+        extraction_fields = [
+            "document_type",
+            "party_1",
+            "party_2",
+            "effective_date",
+            "expiry_date",
+            "contract_duration",
+            "payment_terms",
+            "termination_notice",
+            "governing_law"
+        ]
+
+        for field in extraction_fields:
+            setattr(extraction_record, field, extraction[field])
+
+        extraction_record.extraction_status = "completed"
+
+        # 6. Save risk assessment
+        risk_record = db.query(LegalRiskAssessment).filter(
+            LegalRiskAssessment.document_id == document_id
+        ).first()
+
+        if not risk_record:
+            risk_record = LegalRiskAssessment(
+                document_id=document_id
+            )
+            db.add(risk_record)
+
+        risk_record.overall_risk_level = risk["overall_risk_level"]
+        risk_record.risk_summary = risk["risk_summary"]
+        risk_record.risks = risk["risks"]
+        risk_record.assessment_status = "completed"
+
+        # 7. Save consolidated review report
+        report_record = db.query(LegalReviewReport).filter(
+            LegalReviewReport.document_id == document_id
+        ).first()
+
+        if not report_record:
+            report_record = LegalReviewReport(
+                document_id=document_id
+            )
+            db.add(report_record)
+
+        report_record.executive_summary = (
+            review_report["executive_summary"]
+        )
+
+        report_record.document_overview = (
+            review_report["document_overview"]
+        )
+
+        report_record.report_data = review_report
+        report_record.report_status = "completed"
+
+        # A regenerated report requires a fresh human review.
+        report_record.human_review_status = "pending"
+        report_record.reviewed_by = None
+        report_record.reviewer_comments = None
+        report_record.reviewed_at = None
+
+        # 8. Commit all database changes together
+        db.commit()
+        db.refresh(report_record)
+
+        return {
+            "document_id": document_id,
+            "filename": document.filename,
+            "workflow_status": result["workflow_status"],
+            "current_step": result["current_step"],
+            "classification": classification,
+            "extraction": extraction,
+            "risk_assessment": risk,
+            "report_id": report_record.report_id,
+            "report_status": report_record.report_status,
+            "human_review_status": report_record.human_review_status,
+            "executive_summary": report_record.executive_summary
+        }
+
+    except Exception as exc:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to save workflow results: {str(exc)}"
+        )
 
