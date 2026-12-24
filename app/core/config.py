@@ -15,6 +15,8 @@ class Settings(BaseSettings):
 
     AZURE_OPENAI_DEPLOYMENT: str = ""
 
+    LANGGRAPH_DATABASE_URL: str
+
     model_config = SettingsConfigDict(
         env_file=".env",
         extra="ignore"

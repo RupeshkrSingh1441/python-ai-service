@@ -14,7 +14,16 @@ initial_state = {
     "failed_step": None
 }
 
-result = legal_review_graph.invoke(initial_state)
+config = {
+    "configurable": {
+        "thread_id": "test-legal-review-failure-001"
+    }
+}
+
+result = legal_review_graph.invoke(
+    initial_state,
+    config=config
+)
 
 print("\n========== FAILURE TEST ==========")
 print("Workflow Status:", result["workflow_status"])

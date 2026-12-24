@@ -23,7 +23,18 @@ def execute_legal_review_workflow(
     }
 
     try:
-        final_state = legal_review_graph.invoke(initial_state)
+        # Unique checkpoint thread for each document
+        config = {
+            "configurable": {
+                "thread_id": document_id
+            }
+        }
+
+        # Execute LangGraph workflow
+        final_state = legal_review_graph.invoke(
+            initial_state,
+            config=config
+        )
 
         return final_state
 

@@ -12,43 +12,57 @@ from app.workflows.legal_review_nodes import (
     workflow_error_agent
 )
 
+from app.core.langgraph_checkpointer import initialize_checkpointer
 
-def route_after_validation(state: LegalReviewState):
+
+def route_after_validation(state: dict) -> str:
     if state.get("workflow_status") == "failed":
         return "error_handler"
 
     return "classification"
 
 
-def route_after_classification(state: LegalReviewState):
+def route_after_classification(state: dict) -> str:
+    if state.get("workflow_status") == "failed":
+        return "error_handler"
+
     if not state.get("classification_result"):
         return "error_handler"
 
     return "extraction"
 
 
-def route_after_extraction(state: LegalReviewState):
+def route_after_extraction(state: dict) -> str:
+    if state.get("workflow_status") == "failed":
+        return "error_handler"
+
     if not state.get("extraction_result"):
         return "error_handler"
 
     return "risk_assessment"
 
 
-def route_after_risk_assessment(state: LegalReviewState):
+def route_after_risk_assessment(state: dict) -> str:
+    if state.get("workflow_status") == "failed":
+        return "error_handler"
+
     if not state.get("risk_assessment_result"):
         return "error_handler"
 
     return "report_generation"
 
 
-def route_after_report(state: LegalReviewState):
+def route_after_report(state: dict) -> str:
+    if state.get("workflow_status") == "failed":
+        return "error_handler"
+
     if not state.get("review_report_result"):
         return "error_handler"
 
     return END
 
 
-def build_legal_review_graph():
+def build_legal_review_graph(checkpointer=None):
 
     workflow = StateGraph(LegalReviewState)
 
@@ -108,7 +122,11 @@ def build_legal_review_graph():
 
     workflow.add_edge("error_handler", END)
 
-    return workflow.compile()
+    return workflow.compile(checkpointer=checkpointer)
 
 
-legal_review_graph = build_legal_review_graph()
+# Initialize PostgreSQL checkpointer
+checkpointer = initialize_checkpointer()
+
+# Compile graph with persistent checkpoint storage
+legal_review_graph = build_legal_review_graph(checkpointer)

@@ -36,7 +36,16 @@ initial_state = {
 
 print("\n========== LANGGRAPH EXECUTION ==========\n")
 
-final_state = legal_review_graph.invoke(initial_state)
+config = {
+    "configurable": {
+        "thread_id": "test-legal-review-001"
+    }
+}
+
+final_state = legal_review_graph.invoke(
+    initial_state,
+    config=config
+)
 
 print("\n========== FINAL GRAPH RESULT ==========\n")
 

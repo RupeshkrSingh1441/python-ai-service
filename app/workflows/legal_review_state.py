@@ -25,6 +25,7 @@ class LegalReviewState(TypedDict, total=False):
     current_step: str
     workflow_status: str
     error_message: Optional[str]
-
-    retry_count: int
     failed_step: Optional[str]
+    
+    retry_count: int
+    

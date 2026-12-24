@@ -3,6 +3,11 @@ from fastapi import FastAPI
 
 from app.api.routes import router
 from app.core.database import engine, Base
+from app.core.langgraph_checkpointer import (
+    initialize_checkpointer,
+    close_checkpointer
+)
+
 from app.models.document import Document
 from app.models.document_chunk import DocumentChunk
 from app.models.chunk_embedding import ChunkEmbedding
@@ -18,11 +23,26 @@ app = FastAPI(
 )
 
 
-# Create database tables during application startup
 @app.on_event("startup")
 def startup_event():
 
+    # Initialize application database tables
     Base.metadata.create_all(bind=engine)
+
+    # Initialize LangGraph PostgreSQL checkpointer
+    initialize_checkpointer()
+
+    print("Legal AI Platform started successfully")
+    print("LangGraph PostgreSQL checkpointer initialized")
+
+
+@app.on_event("shutdown")
+def shutdown_event():
+
+    # Close LangGraph PostgreSQL connection pool
+    close_checkpointer()
+
+    print("LangGraph PostgreSQL connection pool closed")
 
 
 app.include_router(
